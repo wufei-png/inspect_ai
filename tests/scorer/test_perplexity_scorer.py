@@ -1,11 +1,16 @@
 """Tests for perplexity scorer and metrics."""
 
 import math
+from pathlib import Path
 
 import pytest
 from test_helpers.utils import simple_task_state
 
+from inspect_ai import Epochs, Task, eval
+from inspect_ai.dataset import Sample
+from inspect_ai.log import EvalLog
 from inspect_ai.model._model_output import Logprob, Logprobs
+from inspect_ai.scorer import Scorer, scorer
 from inspect_ai.scorer._metric import SampleScore, Score
 from inspect_ai.scorer._metrics.perplexity import (
     perplexity_per_seq,
@@ -251,3 +256,75 @@ def test_per_seq_overflow_returns_inf() -> None:
     scores = [_make_sample_score(num_tokens=10, sum_log_probs=-10000.0)]
     result = perplexity_per_seq()(scores)  # type: ignore[arg-type]
     assert float(result) == math.inf  # type: ignore[arg-type]
+
+
+@scorer(metrics=[perplexity_per_token(), perplexity_per_seq()])
+def _epoch_nll_scorer(scores: dict[int | str, list[Score | None]]) -> Scorer:
+    async def score(state: TaskState, target: Target) -> Score | None:
+        return scores[state.sample_id][state.epoch - 1]
+
+    return score
+
+
+def _eval_epoch_nll_scores(
+    scores: dict[int | str, list[Score | None]], epochs: int | Epochs, log_dir: Path
+) -> EvalLog:
+    task = Task(
+        dataset=[Sample(id=sample_id, input="x") for sample_id in scores],
+        solver=[],
+        scorer=_epoch_nll_scorer(scores),
+        epochs=epochs,
+    )
+    log = eval(
+        task,
+        model="mockllm/model",
+        display="none",
+        ctl_server=False,
+        log_dir=str(log_dir),
+    )[0]
+    assert log.status == "success", log.error
+    return log
+
+
+@pytest.mark.parametrize("nlls", [(1.0, 3.0), (3.0, 1.0)])
+@pytest.mark.parametrize("epochs", [2, Epochs(2, [])], ids=["default", "no-reducer"])
+def test_perplexity_uses_all_epochs_in_either_order(
+    nlls: tuple[float, float], epochs: int | Epochs, tmp_path: Path
+) -> None:
+    log = _eval_epoch_nll_scores(
+        {"sample": [_make_sample_score(1, -nll).score for nll in nlls]},
+        epochs,
+        tmp_path,
+    )
+
+    assert log.results is not None
+    (result,) = log.results.scores
+    assert {
+        name: metric.value for name, metric in result.metrics.items()
+    } == pytest.approx(
+        {"perplexity_per_token": math.exp(2), "perplexity_per_seq": math.exp(2)}
+    )
+
+
+def test_perplexity_weights_only_scored_epochs(tmp_path: Path) -> None:
+    log = _eval_epoch_nll_scores(
+        {
+            "a": [_make_sample_score(4, -4).score, _make_sample_score(2, -6).score],
+            "b": [None, _make_sample_score(1, -4).score],
+            "c": [
+                Score.unscored(metadata={"num_tokens": 50, "sum_log_probs": -500.0}),
+                _make_sample_score(3, -6).score,
+            ],
+        },
+        2,
+        tmp_path,
+    )
+
+    assert log.results is not None
+    (result,) = log.results.scores
+    assert result.metrics["perplexity_per_token"].value == pytest.approx(
+        math.exp(20 / 10)
+    )
+    assert result.metrics["perplexity_per_seq"].value == pytest.approx(math.exp(10 / 4))
+    assert (result.scored_samples, result.unscored_samples) == (4, 1)
+    assert not log.reductions

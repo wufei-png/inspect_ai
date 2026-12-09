@@ -1,4 +1,4 @@
-"""Perplexity metrics for aggregating NLL scores across samples.
+"""Perplexity metrics for aggregating NLL scores across sample epochs.
 
 Perplexity is defined as the exponentiated average negative log-likelihood:
 
@@ -7,16 +7,15 @@ Perplexity is defined as the exponentiated average negative log-likelihood:
 Two aggregation strategies are provided:
 
 - ``perplexity_per_token``: Standard corpus-level perplexity weighted by
-  token count.  Longer samples contribute proportionally more.  This matches
+  the token count of each scored sample epoch. This matches
   the HuggingFace Transformers documentation and the EleutherAI
   lm-evaluation-harness (``weighted_perplexity``).
 
-- ``perplexity_per_seq``: Equal weight per sample regardless of length.
-  Computes ``exp(mean_over_samples(-sum_log_probs_i / num_tokens_i))``
-  -- the geometric mean of per-sample perplexities.  This has no
-  equivalent in the EleutherAI lm-evaluation-harness: its ``perplexity``
-  aggregation is ``exp(-mean(loglikelihood_i))`` over raw per-document
-  log-likelihoods, with no per-token normalization.
+- ``perplexity_per_seq``: Equal weight per scored sample epoch with tokens.
+  The geometric mean of sequence perplexities is
+  ``exp(mean(-sum_log_probs_i / num_tokens_i))``. The EleutherAI
+  lm-evaluation-harness computes its ``perplexity`` as
+  ``exp(-mean(loglikelihood_i))`` over raw per-document log-likelihoods.
 
 Both metrics expect each score's metadata to contain ``"num_tokens"``
 and ``"sum_log_probs"`` (set by the perplexity and target_perplexity
@@ -69,11 +68,11 @@ def _exp_or_inf(value: float) -> float:
         return float("inf")
 
 
-@metric
+@metric(scores="unreduced")
 def perplexity_per_token() -> Metric:
     """Corpus-level perplexity weighted by token count.
 
-    Longer samples contribute proportionally more.  Computed as
+    Pools tokens across all scored sample epochs. Computed as
     ``exp(-total_sum_log_probs / total_num_tokens)``.
 
     This is the standard definition of corpus perplexity used in the
@@ -95,20 +94,16 @@ def perplexity_per_token() -> Metric:
     return metric_fn
 
 
-@metric
+@metric(scores="unreduced")
 def perplexity_per_seq() -> Metric:
-    """Corpus-level perplexity with equal weight per sample.
+    """Corpus-level perplexity with equal weight per scored sample epoch.
 
-    Each sample's per-token NLL is averaged, then exponentiated.
-    Computed as ``exp(mean_over_samples(-sum_log_probs_i / num_tokens_i))``
-    -- the geometric mean of per-sample perplexities.
+    Average the per-token NLL of each scored sample epoch with tokens and
+    exponentiate the result. This is the geometric mean of sequence
+    perplexities, ``exp(mean(-sum_log_probs_i / num_tokens_i))``.
 
-    Unlike ``perplexity_per_token``, this gives equal weight to each
-    sample regardless of length, preventing long samples from
-    dominating the metric.  The EleutherAI lm-evaluation-harness
-    ``perplexity`` aggregation is a different metric,
-    ``exp(-mean(loglikelihood_i))`` over raw per-document
-    log-likelihoods with no per-token normalization.
+    The EleutherAI lm-evaluation-harness computes its ``perplexity`` as
+    ``exp(-mean(loglikelihood_i))`` over raw per-document log-likelihoods.
     """
 
     def metric_fn(scores: list[SampleScore]) -> float:
